@@ -1,10 +1,11 @@
-// RetroGC MiSTer launcher: the PC launcher's "insert a card" screen on MiSTer FPGA.
+// RetroGC launcher UI: the PC launcher's "insert a card" screen on MiSTer FPGA (retrogc-mister)
+// and Recalbox (retrogc-recalbox, in place of EmulationStation).
 //
-//   retrogc-mister [--autostart N] [--config FILE]  run on the MiSTer (started by retrogc_ui.sh)
-//   retrogc-mister --preview [--card DIR] [--size WxH] [--autostart N]
-//                                                   desktop preview in a window (SDL build)
-//   retrogc-mister --screenshot OUT.png [--card DIR] [--size WxH] [--state STATE]
-//                                                   renders one frame to a PNG (any build)
+//   retrogc-<platform> [--autostart N] [--config FILE]  run on the device (started by retrogc_ui.sh)
+//   retrogc-<platform> --preview [--card DIR] [--size WxH] [--autostart N]
+//                                                       desktop preview in a window (SDL build)
+//   retrogc-<platform> --screenshot OUT.png [--card DIR] [--size WxH] [--state STATE]
+//                                                       renders one frame to a PNG (any build)
 
 #include <algorithm>
 #include <csignal>
@@ -21,18 +22,30 @@
 #define RETROGC_VERSION "0.0.0"
 #endif
 
+#if defined(RETROGC_PLATFORM_RECALBOX)
+#define PLATFORM_NAME "Recalbox"
+#define EXE "retrogc-recalbox"
+#define DEVICE_CONFIG "/recalbox/share/system/retrogc/retrogc-recalbox.ini"
+#define SCRIPT_OFF "(retrogc.sh, started from custom.sh)"
+#else
+#define PLATFORM_NAME "MiSTer"
+#define EXE "retrogc-mister"
+#define DEVICE_CONFIG "/media/fat/retrogc/retrogc-mister.ini"
+#define SCRIPT_OFF "(Scripts -> retrogc.sh)"
+#endif
+
 namespace {
 
 void usage()
 {
-    printf("RetroGC MiSTer launcher %s\n\n"
-           "  retrogc-mister [--autostart N] [--config FILE]\n"
-           "  retrogc-mister --preview [--card DIR] [--size WxH] [--autostart N]\n"
-           "  retrogc-mister --screenshot OUT.png [--card DIR] [--size WxH] [--state waiting|loading|ready|playing|error]\n\n"
+    printf("RetroGC " PLATFORM_NAME " launcher %s\n\n"
+           "  " EXE " [--autostart N] [--config FILE]\n"
+           "  " EXE " --preview [--card DIR] [--size WxH] [--autostart N]\n"
+           "  " EXE " --screenshot OUT.png [--card DIR] [--size WxH] [--state waiting|loading|ready|playing|error]\n\n"
            "  --autostart N  seconds the game info is shown before the game starts\n"
            "                 (0: at once, -1: wait for A); overrides the settings\n"
-           "  --config FILE  settings file (default /media/fat/retrogc/retrogc-mister.ini\n"
-           "                 on the MiSTer, ./retrogc-mister.ini otherwise)\n",
+           "  --config FILE  settings file (default " DEVICE_CONFIG "\n"
+           "                 on the device, ./" EXE ".ini otherwise)\n",
            RETROGC_VERSION);
 }
 
@@ -86,11 +99,10 @@ int main(int argc, char **argv)
         }
     }
 
-    if (o.mode == Options::Mode::Mister) {
-        logf("RetroGC MiSTer launcher %s started (PID %d)", RETROGC_VERSION, (int)getpid());
+    if (o.mode == Options::Mode::Device) {
+        logf("RetroGC " PLATFORM_NAME " launcher %s started (PID %d)", RETROGC_VERSION, (int)getpid());
         if (script_launcher_running()) {
-            logf("ERROR: the script-only launcher (retrogc.sh) is running. Turn it OFF first "
-                 "(Scripts -> retrogc.sh).");
+            logf("ERROR: the script-only launcher (retrogc.sh) is running. Turn it OFF first " SCRIPT_OFF ".");
             return 1;
         }
     }

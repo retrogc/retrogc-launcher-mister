@@ -161,7 +161,7 @@ lv_obj_t *Ui::chip(lv_obj_t *parent, const std::string &label, int font_px)
     return c;
 }
 
-void Ui::create(int w, int h, const std::string &version, bool scanlines)
+void Ui::create(int w, int h, const std::string &version, const std::string &platform, bool scanlines)
 {
     destroy();
     scanlines_ = scanlines;
@@ -169,11 +169,15 @@ void Ui::create(int w, int h, const std::string &version, bool scanlines)
     w_ = w;
     h_ = h;
     s_ = std::min(w / 960.0f, h / 540.0f);
+    // Above 720p, grow half as fast: 1080p shows more, in smaller text, instead of a blown-up 720p
+    const float s720 = 720 / 540.0f;
+    if (s_ > s720) s_ = s720 + (s_ - s720) * 0.5f;
     compact_ = h < 300; // 15 kHz / 240p
     // HDMI modes have square pixels. Low resolution modes go to a 4:3 CRT: 512x224 shown 4:3 has
     // pixels 0.58 as wide as tall, so a square must be ~1.7x more pixels wide than tall.
     par_ = compact_ ? (4.0f / 3.0f) * h / w : 1.0f;
     version_ = version;
+    platform_label_ = platform;
     compute_metrics();
 
     screen_ = lv_obj_create(nullptr);
@@ -209,7 +213,7 @@ void Ui::compute_metrics()
         // MainWindow.axaml, scaled
         m.mx = sc(40), m.my = sc(30);
         m.brand_px = pixel_font(18), m.label_px = pixel_font(11), m.clock_px = pixel_font(22);
-        m.title_px = pixel_font(26), m.platform_chip_px = pixel_font(12), m.chip_px = pixel_font(10);
+        m.title_px = pixel_font(20), m.platform_chip_px = pixel_font(11), m.chip_px = pixel_font(10);
         m.hint_px = pixel_font(10);
         m.body_font = BodyFont, m.body_px = std::max(10, sc(18)), m.body_line = sc(28);
         m.small_font = BodyFont, m.small_px = std::max(10, sc(15));
@@ -398,7 +402,7 @@ void Ui::build_main()
     // Platform chip (rebuilt in update())
     platform_chip_box_ = box(details);
     lv_obj_set_size(platform_chip_box_, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    if (!compact_) lv_obj_set_style_pad_bottom(platform_chip_box_, sc(12) - m.row_gap, 0);
+    if (!compact_) lv_obj_set_style_pad_bottom(platform_chip_box_, std::max(0, sc(12) - m.row_gap), 0); // < 0 crops its border
 
     const lv_font_t *title_font = font(PixelFont, m.title_px);
     title_ = text(details, title_font, theme::TextStrong);
@@ -533,7 +537,7 @@ void Ui::build_footer()
         lv_obj_t *l2 = box(right);
         lv_obj_set_size(l2, led, led);
         fill(l2, theme::Cyan);
-        set_text(text(right, mono, theme::TextDim), "MISTER FPGA");
+        set_text(text(right, mono, theme::TextDim), platform_label_);
 
         lv_obj_update_layout(right);
         right_w = lv_obj_get_width(right) + sc(20);

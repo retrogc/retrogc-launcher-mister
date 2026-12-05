@@ -1,9 +1,19 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(retrogc-mister VERSION 0.1.0 LANGUAGES C CXX)
+project(retrogc-launcher-ui VERSION 0.1.0 LANGUAGES C CXX)
 
-# OFF: the MiSTer binary (cross-compile with cmake/mister-armhf.cmake).
-# ON: the desktop preview, an SDL2 window on the PC (same UI and card logic).
+# The machine the launcher runs on:
+#   mister    retrogc-mister    (cross-compile with cmake/mister-armhf.cmake)
+#   recalbox  retrogc-recalbox  (cmake/recalbox-aarch64.cmake, cmake/mister-armhf.cmake for 32-bit
+#                                Raspberry Pi, or the native compiler on a PC)
+set(RETROGC_PLATFORM mister CACHE STRING "Target platform: mister or recalbox")
+set_property(CACHE RETROGC_PLATFORM PROPERTY STRINGS mister recalbox)
+if(NOT RETROGC_PLATFORM MATCHES "^(mister|recalbox)$")
+    message(FATAL_ERROR "RETROGC_PLATFORM must be mister or recalbox")
+endif()
+set(LAUNCHER retrogc-${RETROGC_PLATFORM})
+
+# ON: the desktop preview of that platform, an SDL2 window on the PC (same UI and card logic).
 option(RETROGC_SDL "Build the desktop preview (SDL2 window)" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -39,28 +49,41 @@ embed_file(${GEN}/font_vt323.c ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/VT323-Re
 embed_file(${GEN}/font_inter.c ${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-Regular.ttf font_inter)
 
 # ------------------------------------------------------------------ the launcher
-add_executable(retrogc-mister
+add_executable(${LAUNCHER}
     src/main.cpp
     src/app.cpp
     src/card.cpp
     src/card_monitor.cpp
     src/image.cpp
     src/log.cpp
-    src/mister.cpp
     src/settings.cpp
     src/ui.cpp
+    src/platform/device_platform.cpp
+    src/platform/desktop_platform.cpp
+    src/platform/mister.cpp
+    src/platform/mister_platform.cpp
+    src/platform/recalbox_platform.cpp
     ${GEN}/font_press_start_2p.c
     ${GEN}/font_vt323.c
     ${GEN}/font_inter.c)
 
-target_include_directories(retrogc-mister PRIVATE src third_party)
+target_include_directories(${LAUNCHER} PRIVATE src third_party)
 # The release workflow passes -DRETROGC_VERSION=X.Y.Z
 set(RETROGC_VERSION "${PROJECT_VERSION}" CACHE STRING "Version shown by the launcher")
-target_compile_definitions(retrogc-mister PRIVATE RETROGC_VERSION="${RETROGC_VERSION}")
-target_compile_options(retrogc-mister PRIVATE -Wall -Wextra)
-target_link_libraries(retrogc-mister PRIVATE lvgl m)
+target_compile_definitions(${LAUNCHER} PRIVATE RETROGC_VERSION="${RETROGC_VERSION}")
+if(RETROGC_PLATFORM STREQUAL "recalbox")
+    target_compile_definitions(${LAUNCHER} PRIVATE RETROGC_PLATFORM_RECALBOX=1)
+endif()
+target_compile_options(${LAUNCHER} PRIVATE -Wall -Wextra)
+target_link_libraries(${LAUNCHER} PRIVATE lvgl m)
 
-if(CMAKE_CROSSCOMPILING)
-    # One self-contained file to copy to the SD card
-    target_link_options(retrogc-mister PRIVATE -static -s)
+# One self-contained file to copy to the SD card / the Recalbox share (not for the SDL preview)
+if(CMAKE_CROSSCOMPILING OR NOT RETROGC_SDL)
+    set(static_default ON)
+else()
+    set(static_default OFF)
+endif()
+option(RETROGC_STATIC "Link statically and strip" ${static_default})
+if(RETROGC_STATIC)
+    target_link_options(${LAUNCHER} PRIVATE -static -s)
 endif()

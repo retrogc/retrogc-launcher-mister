@@ -1,4 +1,4 @@
-# RetroGC Launcher for MiSTer FPGA (UI version)
+# RetroGC Launcher UI (MiSTer FPGA, Recalbox)
 
 <div align="center">
 <img src="docs/mister-crt.jpg" alt="The RetroGC launcher on a MiSTer, on a Sony Trinitron CRT at 15 kHz" width="640" />
@@ -75,6 +75,31 @@ Log: `/tmp/retrogc-mister.log`.
 
 Requirements: `fb_terminal=1` in `MiSTer.ini` (the default), so F9 works.
 
+## Recalbox
+
+The same launcher, with the same look, replaces EmulationStation on Recalbox 10: insert a card,
+see its cover and details, and the game starts through Recalbox's own `emulatorlauncher` (the
+card's `retroarch` section). When the game exits, the launcher comes back. It runs on
+Raspberry Pi 4/5 (aarch64), PC (x86_64) and 32-bit Raspberry Pi 3 / Zero 2 (armhf), on HDMI and on
+CRT (240p modes use the compact layout; "super resolutions" such as 1920x240 are drawn at 320x240
+and stretched).
+
+Install: download `retrogc-launcher-recalbox.zip` from the
+[latest release](https://github.com/retrogc/retrogc-launcher-mister/releases/latest), unzip it in
+the Recalbox share (`/recalbox/share`, or `\\RECALBOX\share` from a PC), then over SSH (user `root`,
+password `recalboxroot`):
+
+```bash
+bash /recalbox/share/system/retrogc/retrogc_ui.sh --enable   # start it now and at every boot
+bash /recalbox/share/system/retrogc/retrogc_ui.sh --disable  # back to EmulationStation
+```
+
+Pads use the buttons set in EmulationStation (`es_input.cfg`): A / Start = play, B = back,
+X / Y / Select = settings; a keyboard works too (Enter, Esc, Tab). In the settings, **START EMULATIONSTATION**
+leaves the launcher for EmulationStation (until the next boot), and **AT RECALBOX BOOT** chooses
+what starts at boot. If the script-only launcher (`retrogc.sh`) is enabled, disable it first.
+Logs: `/tmp/retrogc-recalbox.log`, and the game's output in `/tmp/retrogc-game.log`.
+
 ## Build
 
 Needs the ARM GNU toolchain 10.2-2020.11 `arm-none-linux-gnueabihf` (the one Main_MiSTer uses), by
@@ -86,7 +111,15 @@ LVGL v9.2.2 is fetched by CMake; stb and nlohmann/json are in `third_party/`.
 cmake -B build-mister -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mister-armhf.cmake
 cmake --build build-mister
 
-# Desktop preview: the same UI in a window (needs libsdl2-dev).
+# Recalbox binaries (static): -DRETROGC_PLATFORM=recalbox, plus a toolchain file for the Pi
+cmake -B build-recalbox-aarch64 -G Ninja -DRETROGC_PLATFORM=recalbox \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/recalbox-aarch64.cmake       # needs g++-aarch64-linux-gnu
+cmake -B build-recalbox-armhf -G Ninja -DRETROGC_PLATFORM=recalbox \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/mister-armhf.cmake           # 32-bit Pi: the MiSTer toolchain
+cmake -B build-recalbox-x86_64 -G Ninja -DRETROGC_PLATFORM=recalbox  # PC: the native compiler
+
+# Desktop preview: the same UI in a window (needs libsdl2-dev). Add -DRETROGC_PLATFORM=recalbox
+# to preview the Recalbox labels.
 # I = insert / remove the card, Enter = A, Esc = B, Q = quit
 cmake -B build-host -G Ninja -DRETROGC_SDL=ON
 cmake --build build-host
@@ -97,7 +130,12 @@ cmake --build build-host
 ```
 
 Releases: run the **Build Release** workflow (Actions tab) with a version number. It builds the
-binary with the same toolchain and publishes `retrogc-launcher-mister.zip`, laid out like the SD card.
+binaries and publishes `retrogc-launcher-mister.zip` (laid out like the SD card) and
+`retrogc-launcher-recalbox.zip` (laid out like `/recalbox/share`).
+
+Code: everything is shared except `src/platform/`: `mister_platform.cpp` (cores through
+Main_MiSTer), `recalbox_platform.cpp` (framebuffer, emulatorlauncher) and `desktop_platform.cpp`
+(preview), behind the small interface in `src/platform.h`.
 
 ## Fonts
 

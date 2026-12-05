@@ -56,7 +56,7 @@ bool Settings::save(const std::string &path) const
         logf("Cannot write %s", tmp.c_str());
         return false;
     }
-    fprintf(f, "# RetroGC MiSTer launcher settings (also editable from the launcher: X button)\n");
+    fprintf(f, "# RetroGC launcher settings (also editable from the launcher: X button)\n");
     fprintf(f, "# autostart: seconds before the game starts, -1 = wait for A, 0 = at once\n");
     fprintf(f, "autostart=%d\n", autostart);
     fprintf(f, "# show_at_boot: 1 = take the screen at boot, 0 = stay in the background until a card\n");

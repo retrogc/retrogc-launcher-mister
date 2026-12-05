@@ -79,11 +79,73 @@ bool remount_ro(const std::string &target)
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
+// Block device whose volume label is |label|, from blkid's output (BusyBox blkid has no -L).
+std::string blkid_device(const std::string &label)
+{
+    std::string out;
+    FILE *f = popen("blkid 2>/dev/null", "r");
+    if (!f) return out;
+    char line[512];
+    std::string want = "LABEL=\"" + label + "\"";
+    while (out.empty() && fgets(line, sizeof(line), f)) {
+        if (!strstr(line, want.c_str())) continue;
+        if (char *colon = strchr(line, ':')) out.assign(line, colon - line);
+    }
+    pclose(f);
+    return out;
+}
+
+// Runs a command without a shell; true when it exits with 0.
+bool run(const std::vector<const char *> &argv)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        std::vector<char *> args;
+        for (const char *a : argv) args.push_back((char *)a);
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        _exit(127);
+    }
+    if (pid < 0) return false;
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 } // namespace
 
 CardMonitor::CardMonitor(std::string label, std::string simulated_dir)
-    : device_link_("/dev/disk/by-label/" + label), sim_dir_(std::move(simulated_dir))
+    : device_link_("/dev/disk/by-label/" + label), sim_dir_(std::move(simulated_dir)), label_(label)
 {
+}
+
+// Is the card's device there? Finds it first when it is not known yet (|device_| empty).
+bool CardMonitor::device_present()
+{
+    struct stat st;
+    if (stat(device_link_.c_str(), &st) == 0) {
+        if (device_.empty()) {
+            char real[PATH_MAX];
+            device_ = realpath(device_link_.c_str(), real) ? real : device_link_;
+        }
+        return true;
+    }
+    if (own_mount_.empty()) return false;
+
+    // No /dev/disk/by-label link (Recalbox without udev): the known device, else blkid (once a second)
+    if (!device_.empty()) return stat(device_.c_str(), &st) == 0;
+    double now = now_s();
+    if (now - last_blkid_ < 1.0) return false;
+    last_blkid_ = now;
+    device_ = blkid_device(label_);
+    return !device_.empty();
+}
+
+void CardMonitor::unmount_own()
+{
+    if (!mounted_by_us_) return;
+    if (!run({ "umount", own_mount_.c_str() })) run({ "umount", "-l", own_mount_.c_str() });
+    mounted_by_us_ = false;
 }
 
 void CardMonitor::remount_read_only(const char *reason)
@@ -116,16 +178,15 @@ CardMonitor::Event CardMonitor::poll()
     if (now - last_check_ < period) return Event::None;
     last_check_ = now;
 
-    struct stat st;
-    const bool present = stat(device_link_.c_str(), &st) == 0;
+    if (state_ == State::NoDevice) device_.clear();
+    const bool present = device_present();
 
     switch (state_) {
     case State::NoDevice: {
         if (!present) return Event::None;
-        char real[PATH_MAX];
-        device_ = realpath(device_link_.c_str(), real) ? real : device_link_;
         logf("Card device detected: %s, waiting for the automount", device_.c_str());
         state_ = State::WaitMount;
+        detected_at_ = now;
         return Event::None;
     }
 
@@ -136,6 +197,18 @@ CardMonitor::Event CardMonitor::poll()
             return Event::None;
         }
         std::vector<Mount> m = mounts_of(device_);
+        if (m.empty() && !own_mount_.empty() && now - detected_at_ >= mount_wait_) {
+            // Not automounted: mount it ourselves, read-only
+            mkdir(own_mount_.c_str(), 0755);
+            if (run({ "mount", "-o", "ro", device_.c_str(), own_mount_.c_str() })) {
+                mounted_by_us_ = true;
+                logf("Mounted by RetroGC at %s", own_mount_.c_str());
+                m = mounts_of(device_);
+            } else {
+                logf("Could not mount %s", device_.c_str());
+                detected_at_ = now; // retry later
+            }
+        }
         if (m.empty()) return Event::None;
         // The card may be mounted more than once: use the first mount point.
         mount_point_ = m[0].target;
@@ -152,6 +225,7 @@ CardMonitor::Event CardMonitor::poll()
             return Event::None;
         }
         logf("Card removed (was %s at %s)", device_.c_str(), mount_point_.c_str());
+        unmount_own();
         mount_point_.clear();
         state_ = State::NoDevice;
         return Event::Removed;

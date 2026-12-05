@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <string>
 
+#include "platform.h" // Framebuffer
+
 struct Card;
 
 namespace mister {
@@ -33,12 +35,6 @@ int active_console();
 // Returns -1 when it cannot tell.
 int framebuffer_shown();
 
-struct Framebuffer {
-    uint8_t *mem = nullptr; // first pixel
-    int width = 0;
-    int height = 0;
-    int stride = 0; // bytes
-};
 
 // Shows the Linux framebuffer at a resolution picked for the current video output
 // (about 960x540, integer-scaled by the FPGA) and puts tty1 in graphics mode.

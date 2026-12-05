@@ -3,7 +3,7 @@
 #include <string>
 
 struct Options {
-    enum class Mode { Mister, Desktop, Screenshot } mode = Mode::Mister;
+    enum class Mode { Device, Desktop, Screenshot } mode = Mode::Device; // Device: MiSTer / Recalbox
     int width = 960;            // desktop / screenshot size
     int height = 540;
     std::string card_dir;       // desktop / screenshot: directory used as the inserted card

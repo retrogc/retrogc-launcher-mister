@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y ninja-build zip
+        run: sudo apt-get update && sudo apt-get install -y ninja-build zip g++-aarch64-linux-gnu
 
       - name: Cache the MiSTer toolchain
         id: toolchain-cache
@@ -59,6 +59,25 @@ jobs:
           cmake --build build-mister
           file build-mister/retrogc-mister
 
+      # Recalbox: Raspberry Pi 4/5 (aarch64), PC (x86_64), 32-bit Raspberry Pi (armhf, the MiSTer
+      # toolchain: its Cortex-A9 code runs on the Pi 3 / Zero 2 too). All static.
+      - name: Build (Recalbox)
+        run: |
+          LVGL=-DFETCHCONTENT_SOURCE_DIR_LVGL=$PWD/build-mister/_deps/lvgl-src
+          cmake -B build-recalbox-aarch64 -G Ninja $LVGL -DRETROGC_PLATFORM=recalbox \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/recalbox-aarch64.cmake \
+            -DRETROGC_VERSION=${{ inputs.version }}
+          cmake -B build-recalbox-x86_64 -G Ninja $LVGL -DRETROGC_PLATFORM=recalbox \
+            -DRETROGC_VERSION=${{ inputs.version }}
+          cmake -B build-recalbox-armhf -G Ninja $LVGL -DRETROGC_PLATFORM=recalbox \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/mister-armhf.cmake \
+            -DMISTER_TOOLCHAIN_DIR=$HOME/toolchain/${TOOLCHAIN} \
+            -DRETROGC_VERSION=${{ inputs.version }}
+          for arch in aarch64 x86_64 armhf; do
+            cmake --build build-recalbox-$arch
+            file build-recalbox-$arch/retrogc-recalbox
+          done
+
       # Laid out like the SD card: unzip at its root (/media/fat)
       - name: Create ZIP
         run: |
@@ -70,15 +89,34 @@ jobs:
           cd package
           zip -r ../release/retrogc-launcher-mister.zip retrogc Scripts
 
+      # Laid out like the Recalbox share: unzip in /recalbox/share
+      - name: Create ZIP (Recalbox)
+        run: |
+          dir=package-recalbox/system/retrogc
+          mkdir -p $dir
+          for arch in aarch64 x86_64 armhf; do
+            cp build-recalbox-$arch/retrogc-recalbox $dir/retrogc-recalbox-$arch
+          done
+          cp scripts/recalbox/retrogc_ui.sh LICENSE README.md $dir/
+          chmod a+x $dir/retrogc-recalbox-* $dir/retrogc_ui.sh
+          cd package-recalbox
+          zip -r ../release/retrogc-launcher-recalbox.zip system
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ inputs.version }}
-          name: RetroGC Launcher for MiSTer v${{ inputs.version }}
+          name: RetroGC Launcher UI v${{ inputs.version }}
           generate_release_notes: true
           body: |
             Unzip `retrogc-launcher-mister.zip` at the root of the MiSTer SD card (`/media/fat`),
             then run *Main menu → Scripts → retrogc_ui.sh* to turn the launcher ON.
             If the script-only launcher (`retrogc.sh`) is ON, turn it OFF first.
+
+            **Recalbox** (replaces EmulationStation): unzip `retrogc-launcher-recalbox.zip` in
+            `/recalbox/share`, then over SSH run
+            `bash /recalbox/share/system/retrogc/retrogc_ui.sh --enable`
+            (`--disable` brings EmulationStation back).
           files: |
             release/retrogc-launcher-mister.zip
+            release/retrogc-launcher-recalbox.zip

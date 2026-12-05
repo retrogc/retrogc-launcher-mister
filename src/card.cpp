@@ -110,6 +110,21 @@ bool Card::load(const std::string &path, Card &out, std::string &error)
         c.has_mister = !c.mister.core.empty();
     }
 
+    auto strings = [](const json &obj, const char *key, std::vector<std::string> &out) {
+        auto a = obj.find(key);
+        if (a != obj.end() && a->is_array())
+            for (const auto &v : *a)
+                if (v.is_string()) out.push_back(v.get<std::string>());
+    };
+    auto r = j.find("retroarch");
+    if (r != j.end() && r->is_object()) {
+        c.retroarch.core = get_str(*r, "core");
+        c.retroarch.system = get_str(*r, "system");
+        strings(*r, "roms", c.retroarch.roms);
+        strings(*r, "runtimes", c.retroarch.runtimes);
+        c.has_retroarch = !c.retroarch.core.empty() && !c.retroarch.roms.empty();
+    }
+
     out = std::move(c);
     return true;
 }

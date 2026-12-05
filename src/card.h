@@ -1,6 +1,6 @@
 // A Retro Game Card definition: the .rgc JSON file at the root of a card.
 // Same format as the PC launcher (retrogc-launcher/Src/Models/Card.cs); this side only needs
-// the display fields and the "misterfpga" section.
+// the display fields, the "misterfpga" section (MiSTer) and the "retroarch" section (Recalbox).
 #pragma once
 
 #include <string>
@@ -12,6 +12,13 @@ struct MisterConfig {
     std::string delay = "1";       // MGL <file> attributes (ignored for .mra)
     std::string index = "1";
     std::string type = "f";
+};
+
+struct RetroArchConfig {
+    std::string core;                  // libretro core name, e.g. "snes9x"
+    std::string system;                // Recalbox system, e.g. "snes" ("" = run RetroArch directly)
+    std::vector<std::string> roms;     // relative to the card root; roms[0] is loaded
+    std::vector<std::string> runtimes; // BIOS files, relative to the card root
 };
 
 struct Card {
@@ -26,6 +33,8 @@ struct Card {
 
     bool has_mister = false;
     MisterConfig mister;
+    bool has_retroarch = false;
+    RetroArchConfig retroarch;
 
     std::string definition_path; // absolute path of the .rgc file
     std::string base_dir;        // card root (directory of the .rgc file)

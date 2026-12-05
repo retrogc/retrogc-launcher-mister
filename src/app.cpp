@@ -9,8 +9,12 @@
 #include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/fb.h>
 #include <linux/input.h>
+#include <fstream>
+#include <map>
 #include <memory>
+#include <sstream>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <vector>
@@ -20,7 +24,7 @@
 #include "image.h"
 #include "log.h"
 #include "lvgl.h"
-#include "mister.h"
+#include "platform.h"
 #include "settings.h"
 #include "ui.h"
 
@@ -53,16 +57,30 @@ uint32_t tick_ms()
 
 enum class Action { None, Play, Cancel, Up, Down, Left, Right, Settings, ToggleCard, Quit };
 
-// ------------------------------------------------------------------ MiSTer input (evdev)
+// ------------------------------------------------------------------ input (evdev)
 
-// Reads Main_MiSTer's "MiSTer virtual input" (pads mapped to keys while the Linux framebuffer
-// is shown: A=Enter, B=Esc, d-pad=arrows, L/R=PgUp/PgDn) and real keyboards. Nothing is grabbed:
-// Main_MiSTer keeps seeing everything (its OSD button / F12 still open the menu).
+// Reads keyboards and, on the MiSTer, Main_MiSTer's "MiSTer virtual input" (pads mapped to keys
+// while the Linux framebuffer is shown: A=Enter, B=Esc, d-pad=arrows, L/R=PgUp/PgDn); on Recalbox,
+// gamepads too. Nothing is grabbed: Main_MiSTer (its OSD button / F12 still open the menu) and the
+// emulators keep seeing everything.
 class EvdevInput {
 public:
     ~EvdevInput()
     {
         for (auto &d : devs_) close(d.fd);
+    }
+
+    // Also read gamepads (joysticks): A = play, B = back, X / Y / Select = settings, d-pad and
+    // left stick = directions. Off on the MiSTer, where Main_MiSTer maps pads to keys itself.
+    void set_gamepads(bool on) { gamepads_ = on; }
+    // EmulationStation's es_input.cfg: pads it lists use their configured a / b / x / y / start /
+    // select buttons (generic pads number their buttons in any order)
+    void set_pad_config(const std::string &path)
+    {
+        std::ifstream f(path);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        pad_config_ = ss.str();
     }
 
     void poll(std::vector<Action> &out)
@@ -77,8 +95,17 @@ public:
             struct input_event ev;
             ssize_t n;
             while ((n = read(devs_[i].fd, &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
+                if (ev.type == EV_ABS) {
+                    axis(devs_[i], ev.code, ev.value, out);
+                    continue;
+                }
                 if (ev.type != EV_KEY || ev.value == 0) continue;
                 bool repeat = ev.value == 2;
+                auto mapped = devs_[i].buttons.find(ev.code);
+                if (mapped != devs_[i].buttons.end()) {
+                    if (!repeat) out.push_back(mapped->second);
+                    continue;
+                }
                 switch (ev.code) {
                 case KEY_ENTER:
                 case KEY_KPENTER:
@@ -107,6 +134,34 @@ public:
                 case KEY_PAGEDOWN:
                     out.push_back(Action::Down);
                     break;
+                // gamepads
+                case BTN_SOUTH:
+                case BTN_START:
+                    if (!repeat) out.push_back(Action::Play);
+                    break;
+                case BTN_EAST:
+                    if (!repeat) out.push_back(Action::Cancel);
+                    break;
+                case BTN_NORTH:
+                case BTN_WEST:
+                case BTN_SELECT:
+                    if (!repeat) out.push_back(Action::Settings);
+                    break;
+                // generic USB pads (no gamepad layout): first buttons
+                case BTN_TRIGGER:
+                    if (!repeat) out.push_back(Action::Play);
+                    break;
+                case BTN_THUMB:
+                    if (!repeat) out.push_back(Action::Cancel);
+                    break;
+                case BTN_THUMB2:
+                case BTN_TOP:
+                    if (!repeat) out.push_back(Action::Settings);
+                    break;
+                case BTN_DPAD_UP: out.push_back(Action::Up); break;
+                case BTN_DPAD_DOWN: out.push_back(Action::Down); break;
+                case BTN_DPAD_LEFT: out.push_back(Action::Left); break;
+                case BTN_DPAD_RIGHT: out.push_back(Action::Right); break;
                 default: break;
                 }
             }
@@ -125,10 +180,80 @@ public:
     }
 
 private:
+    struct Axis {
+        int min = 0, max = 0;
+        int dir = 0; // -1, 0, 1: last direction sent
+    };
     struct Dev {
         int fd;
         std::string node;
+        Axis axes[ABS_HAT0Y + 1]; // ABS_X, ABS_Y, ABS_HAT0X, ABS_HAT0Y
+        std::map<int, Action> buttons; // from es_input.cfg
     };
+
+    static std::string attr(const std::string &tag, const char *name)
+    {
+        std::string key = std::string(" ") + name + "=\"";
+        size_t p = tag.find(key);
+        if (p == std::string::npos) return "";
+        p += key.size();
+        return tag.substr(p, tag.find('"', p) - p);
+    }
+
+    // The <inputConfig> of this pad: same SDL GUID (bus, vendor, product, version; the CRC part is
+    // ignored), else the same name.
+    std::map<int, Action> pad_buttons(int fd, const char *name) const
+    {
+        std::map<int, Action> m;
+        if (pad_config_.empty()) return m;
+        struct input_id id = {};
+        ioctl(fd, EVIOCGID, &id);
+        char guid[33];
+        auto le16 = [](char *o, unsigned v) { sprintf(o, "%02x%02x", v & 0xff, (v >> 8) & 0xff); };
+        le16(guid, id.bustype), le16(guid + 4, 0), le16(guid + 8, id.vendor), le16(guid + 12, 0);
+        le16(guid + 16, id.product), le16(guid + 20, 0), le16(guid + 24, id.version), le16(guid + 28, 0);
+
+        std::string block, by_name;
+        for (size_t p = 0; (p = pad_config_.find("<inputConfig ", p)) != std::string::npos; p++) {
+            size_t end = pad_config_.find("</inputConfig>", p);
+            std::string b = pad_config_.substr(p, end == std::string::npos ? std::string::npos : end - p);
+            std::string head = b.substr(0, b.find('>'));
+            if (attr(head, "type") != "joystick") continue;
+            std::string g = attr(head, "deviceGUID");
+            if (g.size() == 32 && g.compare(0, 4, guid, 4) == 0 && g.compare(8, 24, guid + 8, 24) == 0) {
+                block = b;
+                break;
+            }
+            if (by_name.empty() && attr(head, "deviceName") == name) by_name = b;
+        }
+        if (block.empty()) block = by_name;
+        for (size_t p = 0; (p = block.find("<input ", p)) != std::string::npos; p++) {
+            std::string tag = block.substr(p, block.find('>', p) - p);
+            if (attr(tag, "type") != "button") continue;
+            std::string what = attr(tag, "name"), code = attr(tag, "code");
+            if (code.empty()) continue;
+            int c = atoi(code.c_str());
+            if (what == "a" || what == "start") m[c] = Action::Play;
+            else if (what == "b") m[c] = Action::Cancel;
+            else if (what == "x" || what == "y" || what == "select") m[c] = Action::Settings;
+        }
+        return m;
+    }
+
+    // An axis sends one action when it crosses half its range (edge-triggered, like a key press).
+    static void axis(Dev &d, int code, int value, std::vector<Action> &out)
+    {
+        if (code != ABS_X && code != ABS_Y && code != ABS_HAT0X && code != ABS_HAT0Y) return;
+        Axis &a = d.axes[code];
+        if (a.max <= a.min) return;
+        int center = (a.min + a.max) / 2, half = (a.max - a.min) / 4; // a quarter of the range from the center
+        int dir = value < center - half ? -1 : value > center + half ? 1 : 0;
+        if (dir == a.dir) return;
+        a.dir = dir;
+        if (dir == 0) return;
+        bool horizontal = code == ABS_X || code == ABS_HAT0X;
+        out.push_back(horizontal ? (dir < 0 ? Action::Left : Action::Right) : (dir < 0 ? Action::Up : Action::Down));
+    }
 
     void rescan()
     {
@@ -150,9 +275,22 @@ private:
 
             bool main_virtual = !strcmp(name, "MiSTer virtual input");
             bool keyboard = has(KEY_ENTER) && has(KEY_A) && has(KEY_Z) && strcmp(name, "retrogc-keyboard") != 0;
-            if (main_virtual || keyboard) {
-                logf("Input: %s (%s)", node.c_str(), name);
-                devs_.push_back({ fd, node });
+            bool gamepad = gamepads_ && (has(BTN_SOUTH) || has(BTN_JOYSTICK));
+            if (main_virtual || keyboard || gamepad) {
+                logf("Input: %s (%s)%s", node.c_str(), name, gamepad && !keyboard ? " gamepad" : "");
+                Dev dev{ fd, node, {}, {} };
+                if (gamepad) {
+                    dev.buttons = pad_buttons(fd, name);
+                    if (!dev.buttons.empty()) logf("Input: %s uses the EmulationStation mapping", name);
+                }
+                for (int code : { ABS_X, ABS_Y, ABS_HAT0X, ABS_HAT0Y }) {
+                    struct input_absinfo info = {};
+                    if (gamepad && ioctl(fd, EVIOCGABS(code), &info) == 0) {
+                        dev.axes[code].min = info.minimum;
+                        dev.axes[code].max = info.maximum;
+                    }
+                }
+                devs_.push_back(dev);
             } else {
                 close(fd);
             }
@@ -162,13 +300,20 @@ private:
 
     std::vector<Dev> devs_;
     double last_scan_ = -10;
+    bool gamepads_ = false;
+    std::string pad_config_;
 };
 
 // ------------------------------------------------------------------ the launcher
 
 class App {
 public:
-    explicit App(const Options &o) : opt_(o), monitor_("RETROGC", o.mode == Options::Mode::Mister ? "" : o.card_dir) {}
+    explicit App(const Options &o)
+        : opt_(o),
+          platform_(o.mode == Options::Mode::Device ? make_device_platform() : make_desktop_platform(make_device_platform())),
+          monitor_("RETROGC", o.mode == Options::Mode::Device ? "" : o.card_dir)
+    {
+    }
 
     int run();
 
@@ -196,14 +341,11 @@ private:
     void close_settings();
     void settings_rows();
     void change_setting(int delta);
-    bool boot_hook_installed() const;
-    int boot_mode() const; // 0: show the launcher, 1: in the background, 2: disabled
-    void set_boot_mode(int mode);
     static constexpr int SettingsCount = 4;
-    bool preview_boot_disabled_ = false; // desktop preview: no boot hook to look at
     int autostart() const { return opt_.autostart >= -1 ? opt_.autostart : settings_.autostart; }
 
     Options opt_;
+    std::unique_ptr<Platform> platform_;
     Settings settings_;
     std::string config_path_;
     bool settings_open_ = false;
@@ -214,8 +356,11 @@ private:
 
     lv_display_t *disp_ = nullptr;
     std::vector<uint8_t> shadow_;
-    mister::Framebuffer fb_;
-    bool visible_ = false; // our screen is what the TV shows (MiSTer)
+    Framebuffer fb_;
+    // CRT "super resolutions" (1920x240...): the UI is drawn this many times narrower, each pixel
+    // repeated horizontally (fonts have square pixels: drawn at 1920 wide, text would be unreadable)
+    int scale_x_ = 1;
+    bool visible_ = false; // our screen is what the TV shows
     bool want_show_ = true;
     double next_vis_check_ = 0;
     std::vector<Action> sdl_actions_;
@@ -279,7 +424,10 @@ bool App::create_display(int w, int h)
         lv_display_set_user_data(disp_, this);
     }
 
-    ui_.create(w, h, RETROGC_VERSION, settings_.scanlines);
+    std::string footer = platform_->name();
+    for (auto &c : footer) c = (char)std::toupper((unsigned char)c);
+    if (footer == "MISTER") footer = "MISTER FPGA";
+    ui_.create(w, h, RETROGC_VERSION, footer, settings_.scanlines);
     if (settings_open_) settings_rows();
     refresh();
     return true;
@@ -290,15 +438,38 @@ bool App::create_display(int w, int h)
 void App::flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *)
 {
     App *app = (App *)lv_display_get_user_data(disp);
-    if (app->opt_.mode == Options::Mode::Mister && app->visible_ && app->fb_.mem) {
+    const Framebuffer &fb = app->fb_;
+    if (app->platform_->owns_screen() && app->visible_ && fb.mem) {
         int w = lv_display_get_horizontal_resolution(disp);
-        int x1 = std::max<int>(0, area->x1), x2 = std::min<int>(std::min(w, app->fb_.width) - 1, area->x2);
-        int y2 = std::min<int>(app->fb_.height - 1, area->y2);
+        const int k = app->scale_x_;
+        int x1 = std::max<int>(0, area->x1), x2 = std::min<int>(std::min(w, fb.width / k) - 1, area->x2);
+        int y2 = std::min<int>(fb.height - 1, area->y2);
         if (x2 >= x1) {
-            size_t bytes = (size_t)(x2 - x1 + 1) * 4;
-            for (int y = std::max<int>(0, area->y1); y <= y2; y++)
-                memcpy(app->fb_.mem + (size_t)y * app->fb_.stride + x1 * 4,
-                       app->shadow_.data() + ((size_t)y * w + x1) * 4, bytes);
+            for (int y = std::max<int>(0, area->y1); y <= y2; y++) {
+                const uint8_t *src = app->shadow_.data() + ((size_t)y * w + x1) * 4;
+                if (k > 1) { // repeat every pixel k times
+                    uint8_t *row = fb.mem + (size_t)y * fb.stride;
+                    for (int x = x1; x <= x2; x++, src += 4) {
+                        uint32_t px;
+                        memcpy(&px, src, 4);
+                        uint16_t px16 = (uint16_t)(((src[2] & 0xF8) << 8) | ((src[1] & 0xFC) << 3) | (src[0] >> 3));
+                        for (int i = 0; i < k; i++) {
+                            if (fb.bpp == 32) memcpy(row + ((size_t)x * k + i) * 4, &px, 4);
+                            else memcpy(row + ((size_t)x * k + i) * 2, &px16, 2);
+                        }
+                    }
+                } else if (fb.bpp == 32) {
+                    memcpy(fb.mem + (size_t)y * fb.stride + x1 * 4, src, (size_t)(x2 - x1 + 1) * 4);
+                } else { // RGB565 (16 bpp framebuffers, some Recalbox CRT setups)
+                    uint16_t *dst = (uint16_t *)(fb.mem + (size_t)y * fb.stride) + x1;
+                    for (int x = x1; x <= x2; x++, src += 4)
+                        *dst++ = (uint16_t)(((src[2] & 0xF8) << 8) | ((src[1] & 0xFC) << 3) | (src[0] >> 3));
+                }
+            }
+        }
+        if (fb.pan_fd >= 0 && lv_display_flush_is_last(disp)) {
+            struct fb_var_screeninfo var;
+            if (ioctl(fb.pan_fd, FBIOGET_VSCREENINFO, &var) == 0) ioctl(fb.pan_fd, FBIOPAN_DISPLAY, &var);
         }
     }
     lv_display_flush_ready(disp);
@@ -325,7 +496,7 @@ void App::on_inserted()
     } else {
         has_card_ = true;
         logf("Card: %s (%s)", card_.name.c_str(), def.c_str());
-        if (!card_.has_mister) error_ = "This card has no MiSTer FPGA section (\"misterfpga\" in the .rgc file).";
+        error_ = platform_->card_error(card_);
     }
 
     Image cover;
@@ -342,10 +513,7 @@ void App::on_inserted()
         return;
     }
 
-    // Another core is running (started from the stock menu): load the game straight away,
-    // like the script-only launcher does.
-    if (opt_.mode == Options::Mode::Mister && mister::core_name() != "MENU") {
-        logf("Core '%s' is running: starting the game without the launcher screen", mister::core_name().c_str());
+    if (platform_->owns_screen() && platform_->start_at_once()) {
         start_game();
         return;
     }
@@ -364,9 +532,8 @@ void App::on_inserted()
 
 void App::on_removed()
 {
-    if (launched_ && opt_.mode == Options::Mode::Mister) {
-        logf("Card removed: back to the menu core");
-        mister::unload();
+    if (launched_ && platform_->owns_screen()) {
+        platform_->stop_game();
         visible_ = false;
     }
     launched_ = false;
@@ -379,20 +546,15 @@ void App::start_game()
 {
     if (!has_card_) return;
 
-    if (opt_.mode == Options::Mode::Mister) {
-        std::string err = mister::launch(card_);
-        if (!err.empty()) {
-            logf("Launch failed: %s", err.c_str());
-            error_ = err;
-            phase_ = Phase::Error;
-            refresh();
-            return;
-        }
-        visible_ = false; // the game core takes the screen
-    } else {
-        logf("Would load MiSTer core %s with %s", card_.mister.core.c_str(),
-             card_.mister.roms.empty() ? "(no rom)" : card_.mister.roms[0].c_str());
+    std::string err = platform_->launch(card_);
+    if (!err.empty()) {
+        logf("Launch failed: %s", err.c_str());
+        error_ = err;
+        phase_ = Phase::Error;
+        refresh();
+        return;
     }
+    if (platform_->owns_screen()) visible_ = false; // the game takes the screen
 
     launched_ = true;
     error_.clear();
@@ -433,7 +595,7 @@ void App::handle(Action a)
         if (phase_ == Phase::Countdown) {
             phase_ = Phase::Ready;
             refresh();
-        } else if (phase_ == Phase::Playing && opt_.mode != Options::Mode::Mister) {
+        } else if (phase_ == Phase::Playing && !platform_->owns_screen()) {
             phase_ = Phase::Ready; // preview: "the game ended"
             refresh();
         }
@@ -446,20 +608,6 @@ void App::handle(Action a)
 }
 
 // ------------------------------------------------------------------ settings panel
-
-const char *const BootScript = "/media/fat/Scripts/retrogc_ui.sh";
-const char *const StartupFile = "/media/fat/linux/user-startup.sh";
-
-bool App::boot_hook_installed() const
-{
-    FILE *f = fopen(StartupFile, "r");
-    if (!f) return false;
-    char line[256];
-    bool found = false;
-    while (!found && fgets(line, sizeof(line), f)) found = strstr(line, "RetroGC Launcher UI") != nullptr;
-    fclose(f);
-    return found;
-}
 
 void App::open_settings()
 {
@@ -474,40 +622,18 @@ void App::close_settings()
     ui_.hide_settings();
 }
 
-int App::boot_mode() const
-{
-    bool enabled = opt_.mode == Options::Mode::Mister ? boot_hook_installed() : !preview_boot_disabled_;
-    return !enabled ? 2 : settings_.show_at_boot ? 0 : 1;
-}
-
-void App::set_boot_mode(int mode)
-{
-    // "Show" vs "background" is the launcher's own setting; "disabled" removes the boot hook
-    // that retrogc_ui.sh installed in user-startup.sh.
-    if (mode != 2) settings_.show_at_boot = mode == 0;
-
-    bool want_hook = mode != 2;
-    if (opt_.mode != Options::Mode::Mister) {
-        preview_boot_disabled_ = !want_hook;
-    } else if (want_hook != boot_hook_installed()) {
-        std::string cmd = std::string(BootScript) + (want_hook ? " --boot on" : " --boot off");
-        int rc = system((cmd + " >/dev/null 2>&1").c_str());
-        logf("%s: exit %d", cmd.c_str(), rc);
-    }
-}
-
 void App::settings_rows()
 {
     auto on_off = [](bool v) { return std::string(v ? "ON" : "OFF"); };
     std::string start = autostart() < 0 ? "OFF" : autostart() == 0 ? "AT ONCE" : std::to_string(autostart()) + " SEC";
     if (opt_.autostart >= -1) start += " (CMD LINE)";
-    static const char *const boot[] = { "SHOW LAUNCHER", "IN BACKGROUND", "DISABLED" };
+    std::vector<std::string> boot = platform_->boot_choices();
 
     std::vector<SettingsRow> rows = {
         { "GAME AUTO START", start },
-        { "AT MISTER BOOT", boot[boot_mode()] },
+        { platform_->boot_label(), boot[platform_->boot_mode(settings_.show_at_boot)] },
         { "SCANLINES", on_off(settings_.scanlines) },
-        { "GO TO MISTER MENU", "" },
+        { platform_->leave_label(), "" },
     };
     ui_.show_settings(rows, settings_sel_, "A / LEFT / RIGHT: CHANGE  ·  B: CLOSE");
 }
@@ -523,7 +649,11 @@ void App::change_setting(int delta)
         if (phase_ == Phase::Countdown && settings_.autostart < 0) phase_ = Phase::Ready;
         break;
     }
-    case 1: set_boot_mode((boot_mode() + 3 + delta) % 3); break;
+    case 1: {
+        int n = (int)platform_->boot_choices().size();
+        platform_->set_boot_mode((platform_->boot_mode(settings_.show_at_boot) + n + delta) % n, settings_.show_at_boot);
+        break;
+    }
     case 2:
         settings_.scanlines = !settings_.scanlines;
         ui_.set_scanlines(settings_.scanlines);
@@ -531,9 +661,8 @@ void App::change_setting(int delta)
     case 3:
         if (delta > 0) {
             close_settings();
-            if (opt_.mode == Options::Mode::Mister) {
-                logf("Going to the MiSTer menu");
-                mister::hide();
+            if (platform_->owns_screen()) {
+                if (platform_->leave()) g_quit = 1;
                 visible_ = false;
             }
         }
@@ -548,7 +677,7 @@ void App::change_setting(int delta)
 // Keeps |visible_| in line with what the TV shows, and takes the screen when asked to.
 void App::update_visibility()
 {
-    if (opt_.mode != Options::Mode::Mister) {
+    if (!platform_->owns_screen()) {
         visible_ = true;
         return;
     }
@@ -558,57 +687,42 @@ void App::update_visibility()
         want_show_ = true;
     }
 
-    double now = now_s();
-    if (now < next_vis_check_) return;
-    // Quick checks while waiting to take the screen (back from a game), slow ones otherwise
-    next_vis_check_ = now + (want_show_ && !visible_ ? 0.05 : 0.5);
-
-    if (!mister::menu_ready()) {
-        // A game core (or Main_MiSTer restarting): nothing to show on
-        if (visible_) logf("Screen taken by core '%s'", mister::core_name().c_str());
-        visible_ = false;
-        return;
-    }
-
-    int shown = mister::framebuffer_shown();
-    if (shown < 0) return; // Main_MiSTer has not opened our virtual keyboard yet
-
-    // The framebuffer shows another console (a script from the Scripts menu runs on tty2): not
-    // our screen. Wait until it closes, then take the screen if we were asked to.
-    if (shown == 1 && mister::active_console() > 1) {
-        if (visible_) logf("Another console (tty%d) is on the screen", mister::active_console());
-        visible_ = false;
-        return;
-    }
-
-    if (visible_ && shown == 0) {
-        // The user opened the MiSTer menu (OSD button / F12). F9 brings us back.
-        logf("MiSTer menu opened: launcher screen hidden (F9 or a card brings it back)");
-        visible_ = false;
-        mister::release_console();
-        return;
-    }
-
-    bool user_f9 = !visible_ && shown == 1;
-    if (!visible_ && (want_show_ || user_f9) && phase_ != Phase::Playing) {
-        mister::Framebuffer fb;
-        if (mister::show(fb)) {
-            bool resized = fb.width != fb_.width || fb.height != fb_.height || !disp_;
-            fb_ = fb;
-            if (resized) create_display(fb.width, fb.height);
-            visible_ = true;
-            evdev_.flush();
-            lv_obj_invalidate(lv_screen_active());
-            logf("Launcher screen shown (%dx%d)", fb.width, fb.height);
-        } else {
-            logf("Cannot show the launcher screen: running without it (cards still start)");
+    Framebuffer fb;
+    switch (platform_->poll_screen(visible_, want_show_, phase_ == Phase::Playing, fb)) {
+    case Platform::Screen::Unchanged: break;
+    case Platform::Screen::Lost: visible_ = false; break;
+    case Platform::Screen::Failed: want_show_ = false; break;
+    case Platform::Screen::Shown: {
+        bool resized = fb.width != fb_.width || fb.height != fb_.height || !disp_;
+        fb_ = fb;
+        if (resized) {
+            // A 4:3 picture is about 4/3 x height wide: much wider modes are CRT super resolutions
+            int natural_w = fb.height * 4 / 3;
+            scale_x_ = fb.height < 300 && fb.width >= 2 * natural_w ? std::max(1, (fb.width + natural_w / 2) / natural_w) : 1;
+            if (scale_x_ > 1) logf("CRT super resolution: drawing at %dx%d, each pixel %d times", fb.width / scale_x_, fb.height, scale_x_);
+            create_display(fb.width / scale_x_, fb.height);
         }
+        visible_ = true;
         want_show_ = false;
+        evdev_.flush();
+        lv_obj_invalidate(lv_screen_active());
+        logf("Launcher screen shown (%dx%d, %d bpp)", fb.width, fb.height, fb.bpp);
+        break;
+    }
     }
 }
 
 void App::tick()
 {
+    // The game ended by itself (Recalbox: the emulator quit): back to the game info
+    if (phase_ == Phase::Playing && launched_ && platform_->owns_screen() && !platform_->game_running()) {
+        logf("Game ended");
+        launched_ = false;
+        phase_ = Phase::Ready;
+        want_show_ = true;
+        refresh();
+    }
+
     if (phase_ == Phase::Countdown) {
         // The countdown only runs while the screen is shown
         // ... and stands still while the settings are open
@@ -656,12 +770,13 @@ void App::refresh()
             std::string p = up(card_.players);
             m.tags.push_back(p.find("PLAYER") != std::string::npos ? p : p == "1" ? "1 PLAYER" : p + " PLAYERS");
         }
-        if (card_.has_mister) m.tags.push_back(card_.mister_core_name());
+        std::string tag = platform_->card_tag(card_);
+        if (!tag.empty()) m.tags.push_back(tag);
     }
 
     m.error = error_;
     m.progress = -1;
-    const std::string menu_hint = "X: SETTINGS  ·  OSD: MISTER MENU";
+    const std::string menu_hint = "X: SETTINGS" + (platform_->menu_hint().empty() ? "" : "  ·  " + platform_->menu_hint());
     switch (phase_) {
     case Phase::Waiting:
         m.detail = "Waiting for a card…";
@@ -682,7 +797,7 @@ void App::refresh()
         m.hint = "A: PLAY  ·  " + menu_hint;
         break;
     case Phase::Playing:
-        m.detail = "Running on MiSTer";
+        m.detail = std::string("Running on ") + platform_->name();
         m.progress = 100;
         m.hint = menu_hint;
         break;
@@ -729,20 +844,21 @@ int App::screenshot()
 
 int App::run()
 {
-    config_path_ = !opt_.config.empty()                      ? opt_.config
-                   : opt_.mode == Options::Mode::Mister ? "/media/fat/retrogc/retrogc-mister.ini"
-                                                        : "retrogc-mister.ini";
+    config_path_ = !opt_.config.empty() ? opt_.config : platform_->default_config();
     if (settings_.load(config_path_)) logf("Settings: %s", config_path_.c_str());
-    if (opt_.mode == Options::Mode::Mister) want_show_ = settings_.show_at_boot;
+    if (platform_->owns_screen()) want_show_ = settings_.show_at_boot;
 
     lv_init();
     lv_tick_set_cb(tick_ms);
 
     if (opt_.mode == Options::Mode::Screenshot) return screenshot();
 
-    if (opt_.mode == Options::Mode::Mister) {
-        if (!mister::init()) logf("No virtual keyboard: the launcher screen cannot be shown (cards still start)");
+    if (platform_->owns_screen()) {
         // The display is created when the screen is first shown (its size depends on the video mode).
+        if (!platform_->init()) return 1;
+        if (!platform_->card_own_mount().empty()) monitor_.set_fallbacks(platform_->card_own_mount(), 5);
+        evdev_.set_gamepads(platform_->read_gamepads());
+        if (!platform_->pad_config().empty()) evdev_.set_pad_config(platform_->pad_config());
     } else {
         if (!create_display(opt_.width, opt_.height)) return 1;
         if (!opt_.card_dir.empty()) logf("Preview: press I to insert / remove the card, Enter = A, Esc = B, Q quits");
@@ -758,7 +874,7 @@ int App::run()
         uint32_t idle = disp_ ? lv_timer_handler() : 50;
 
         std::vector<Action> actions;
-        if (opt_.mode == Options::Mode::Mister) {
+        if (platform_->owns_screen()) {
             evdev_.poll(actions);
             if (!visible_) actions.clear();
         } else {
@@ -777,12 +893,7 @@ int App::run()
     }
 
     logf("Exiting");
-    if (opt_.mode == Options::Mode::Mister) {
-        if (visible_) mister::hide();
-        else mister::release_console();
-        if (launched_) mister::unload();
-        mister::shutdown();
-    }
+    if (platform_->owns_screen()) platform_->shutdown(visible_, launched_);
     ui_.destroy();
     return 0;
 }

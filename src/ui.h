@@ -39,7 +39,8 @@ public:
     ~Ui();
 
     // Builds the screen for a w x h display (the active LVGL display).
-    void create(int w, int h, const std::string &version, bool scanlines);
+    // |platform|: shown in the footer ("MISTER FPGA", "RECALBOX")
+    void create(int w, int h, const std::string &version, const std::string &platform, bool scanlines);
     void destroy();
 
     // Cover art of the card (nullptr: none). Resampled once to the frame and the background.
@@ -107,6 +108,7 @@ private:
     bool scanlines_ = true;
     lv_obj_t *settings_ = nullptr;
     std::string version_;
+    std::string platform_label_;
     UiModel model_;
     Image cover_src_;
     bool has_cover_ = false;
