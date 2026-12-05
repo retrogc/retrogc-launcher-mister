@@ -59,7 +59,7 @@ pixels (512×224 shown 4:3) so the cover stays square.
 ## Install
 
 Download `retrogc-launcher-mister.zip` from the
-[latest release](https://github.com/retrogc/retrogc-launcher-mister/releases/latest) and unzip it at
+[latest release](https://github.com/retrogc/retrogc-launcher-other/releases/latest) and unzip it at
 the root of the SD card (`/media/fat`). Or copy the files by hand:
 
 | File | To |
@@ -85,7 +85,7 @@ CRT (240p modes use the compact layout; "super resolutions" such as 1920x240 are
 and stretched).
 
 Install: download `retrogc-launcher-recalbox.zip` from the
-[latest release](https://github.com/retrogc/retrogc-launcher-mister/releases/latest), unzip it in
+[latest release](https://github.com/retrogc/retrogc-launcher-other/releases/latest), unzip it in
 the Recalbox share (`/recalbox/share`, or `\\RECALBOX\share` from a PC), then over SSH (user `root`,
 password `recalboxroot`):
 
