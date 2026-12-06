@@ -3,6 +3,7 @@
 // emulatorlauncher, like retrogc-launcher/Platforms/Recalbox/retrogc.sh does, and give the screen
 // back when they exit.
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -11,7 +12,9 @@
 #include <ctime>
 #include <fcntl.h>
 #include <glob.h>
+#include <dirent.h>
 #include <linux/fb.h>
+#include <linux/input.h>
 #include <linux/kd.h>
 #include <string>
 #include <sys/ioctl.h>
@@ -122,6 +125,98 @@ std::string bios_path(const std::string &name)
     return std::string(BiosDir) + "/" + name;
 }
 
+// The pads, as EmulationStation describes them to emulatorlauncher (-p1index, -p1guid ...): without
+// them, configgen sets up no controller. GUIDs are SDL2's, which es_input.cfg uses.
+std::vector<std::string> pad_args()
+{
+    struct Pad {
+        int event;
+        std::string args[8];
+    };
+    std::vector<Pad> pads;
+    DIR *d = opendir("/dev/input");
+    if (!d) return {};
+    while (struct dirent *e = readdir(d)) {
+        if (strncmp(e->d_name, "event", 5)) continue;
+        std::string node = std::string("/dev/input/") + e->d_name;
+        int fd = open(node.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned long keys[KEY_MAX / (8 * sizeof(long)) + 1] = {}, abs[ABS_MAX / (8 * sizeof(long)) + 1] = {};
+        ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys);
+        ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs)), abs);
+        auto bit = [](const unsigned long *b, int k) { return (b[k / (8 * sizeof(long))] >> (k % (8 * sizeof(long)))) & 1; };
+        if (!bit(keys, BTN_SOUTH) && !bit(keys, BTN_JOYSTICK)) {
+            close(fd);
+            continue;
+        }
+        char name[128] = {};
+        ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+        struct input_id id = {};
+        ioctl(fd, EVIOCGID, &id);
+        close(fd);
+
+        // SDL2: buttons BTN_JOYSTICK..KEY_MAX then BTN_MISC..BTN_JOYSTICK; hats ABS_HAT0X..ABS_HAT3Y
+        int buttons = 0, axes = 0, hats = 0;
+        for (int k = BTN_JOYSTICK; k < KEY_MAX; k++) buttons += bit(keys, k);
+        for (int k = BTN_MISC; k < BTN_JOYSTICK; k++) buttons += bit(keys, k);
+        for (int a = 0; a < ABS_MAX; a++) {
+            if (a == ABS_HAT0X) {
+                for (int h = 0; h < 4; h++) hats += bit(abs, ABS_HAT0X + 2 * h) || bit(abs, ABS_HAT0Y + 2 * h);
+                a = ABS_HAT3Y;
+                continue;
+            }
+            axes += bit(abs, a);
+        }
+        uint16_t crc = 0; // SDL_crc16 of the name
+        for (const char *c = name; *c; c++) {
+            crc ^= (uint8_t)*c;
+            for (int i = 0; i < 8; i++) crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+        }
+        char guid[33];
+        unsigned words[8] = { id.bustype, crc, id.vendor, 0, id.product, 0, id.version, 0 };
+        for (int i = 0; i < 8; i++) sprintf(guid + 4 * i, "%02x%02x", words[i] & 0xff, (words[i] >> 8) & 0xff);
+
+        // udev's ID_PATH, from /dev/input/by-path/<path>-event-joystick
+        std::string phys;
+        if (DIR *bp = opendir("/dev/input/by-path")) {
+            while (struct dirent *l = readdir(bp)) {
+                char target[256] = {};
+                std::string link = std::string("/dev/input/by-path/") + l->d_name;
+                if (readlink(link.c_str(), target, sizeof(target) - 1) <= 0 || base_name(target) != e->d_name) continue;
+                std::string n = l->d_name;
+                size_t ev = n.rfind("-event");
+                phys = ev == std::string::npos ? n : n.substr(0, ev);
+                break;
+            }
+            closedir(bp);
+        }
+        pads.push_back({ atoi(e->d_name + 5),
+                         { "", guid, name, std::to_string(axes), std::to_string(hats), std::to_string(buttons), node, phys } });
+    }
+    closedir(d);
+    std::sort(pads.begin(), pads.end(), [](const Pad &a, const Pad &b) { return a.event < b.event; });
+
+    static const char *const keys[8] = { "index", "guid", "name", "nbaxes", "nbhats", "nbbuttons", "devicepath", "physicalpath" };
+    std::vector<std::string> out;
+    for (size_t i = 0; i < pads.size() && i < 10; i++) {
+        pads[i].args[0] = std::to_string(i);
+        for (int k = 0; k < 8; k++) {
+            if (k == 7 && pads[i].args[7].empty()) continue;
+            out.push_back("-p" + std::to_string(i + 1) + keys[k]);
+            out.push_back(pads[i].args[k]);
+        }
+        logf("Pad %zu: %s (%s, %s)", i + 1, pads[i].args[2].c_str(), pads[i].args[1].c_str(), pads[i].args[6].c_str());
+    }
+    return out;
+}
+
+bool is_arcade(const std::string &system)
+{
+    for (const char *s : { "mame", "fbneo", "neogeo", "naomi", "naomigd", "naomi2", "atomiswave", "daphne", "model3" })
+        if (system == s) return true;
+    return false;
+}
+
 // Recalbox's emulatorlauncher (sets up controllers, video and per-system options), or "".
 std::string find_emulator_launcher()
 {
@@ -210,8 +305,14 @@ public:
         std::vector<std::string> args;
         std::string launcher = card.retroarch.system.empty() ? "" : find_emulator_launcher();
         if (!launcher.empty()) {
-            args = { "python3", launcher, "-system", card.retroarch.system, "-rom", rom,
-                     "-emulator", "libretro", "-core", card.retroarch.core };
+            // The arguments EmulationStation gives it: pads, then video (bezels need -ratio / -resolution)
+            args = pad_args();
+            args.insert(args.begin(), { "python3", launcher });
+            args.insert(args.end(), { "-system", card.retroarch.system, "-rom", rom, "-emulator", "libretro",
+                                      "-core", card.retroarch.core, "-ratio", "auto", "-videobackend", "default",
+                                      "-rotation", "0" });
+            if (width_ > 0) args.insert(args.end(), { "-resolution", std::to_string(width_) + "x" + std::to_string(height_) });
+            args.insert(args.end(), { "-systemtype", is_arcade(card.retroarch.system) ? "arcade" : "console" });
         } else {
             std::string core = std::string(CoresDir) + "/" + card.retroarch.core + "_libretro.so";
             if (!file_exists(core)) return "Core not installed: " + core;
@@ -347,6 +448,7 @@ private:
         fb.stride = (int)fix.line_length;
         fb.bpp = (int)var.bits_per_pixel;
         fb.pan_fd = fd_;
+        width_ = (int)var.xres, height_ = (int)var.yres;
         return "";
     }
 
@@ -384,6 +486,7 @@ private:
     }
 
     int fd_ = -1;
+    int width_ = 0, height_ = 0; // the video mode, for emulatorlauncher
     uint8_t *map_ = nullptr;
     size_t map_len_ = 0;
     bool console_graphics_ = false;
