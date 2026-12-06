@@ -83,6 +83,45 @@ bool copy_if_changed(const std::string &src, const std::string &dst, std::string
     return true;
 }
 
+// Where Recalbox expects a BIOS file, from its BIOS list (es_bios.xml: path="amiga/bios/kick40063.A600"
+// for the Amiga cores, whose system directory is bios/amiga/bios), else the bios folder itself.
+std::string bios_path(const std::string &name)
+{
+    for (const char *list : { "/recalbox/share/system/.emulationstation/es_bios.xml",
+                              "/recalbox/share_init/system/.emulationstation/es_bios.xml" }) {
+        FILE *f = fopen(list, "r");
+        if (!f) continue;
+        std::string xml;
+        char buf[4096];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) xml.append(buf, n);
+        fclose(f);
+        for (size_t p = 0; (p = xml.find("path=\"", p)) != std::string::npos;) {
+            p += 6;
+            size_t end = xml.find('"', p);
+            if (end == std::string::npos) break;
+            // a path attribute may list several files, separated by '|'
+            std::string paths = xml.substr(p, end - p);
+            for (size_t q = 0; q <= paths.size();) {
+                size_t bar = paths.find('|', q);
+                std::string rel = paths.substr(q, bar == std::string::npos ? std::string::npos : bar - q);
+                if (rel.find("..") == std::string::npos && base_name(rel) == name) {
+                    std::string dir = BiosDir;
+                    for (size_t s = 0; (s = rel.find('/', s)) != std::string::npos; s++) {
+                        mkdir((dir + "/" + rel.substr(0, s)).c_str(), 0755);
+                    }
+                    return dir + "/" + rel;
+                }
+                if (bar == std::string::npos) break;
+                q = bar + 1;
+            }
+            p = end;
+        }
+        break;
+    }
+    return std::string(BiosDir) + "/" + name;
+}
+
 // Recalbox's emulatorlauncher (sets up controllers, video and per-system options), or "".
 std::string find_emulator_launcher()
 {
@@ -164,7 +203,7 @@ public:
         for (const std::string &r : card.retroarch.runtimes) {
             std::string src;
             if (!card.resolve(r, src, error)) return error;
-            if (!copy_if_changed(src, std::string(BiosDir) + "/" + base_name(src), error)) return error;
+            if (!copy_if_changed(src, bios_path(base_name(src)), error)) return error;
         }
 
         // Recalbox's own launcher when the card names a system, else RetroArch directly
